@@ -32,11 +32,14 @@ import { traceInput } from "../lib/input-trace.js";
 
 export const MINIMAX_QUOTA_PATH = "/v1/token_plan/remains";
 export const MINIMAX_BALANCE_PATH = "/account/query_balance";
+export const MINIMAX_CODING_PLAN_PATH =
+  "/v1/api/openplatform/coding_plan/remains";
 export const MINIMAX_GLOBAL_BASE_URL = "https://api.minimax.io";
 export const MINIMAX_CHINA_BASE_URL = "https://api.minimaxi.com";
 export const MINIMAX_PI_SOURCE = "pi:minimax";
 export const MINIMAX_CLI_SOURCE = "minimax:config.json";
 export const MINIMAX_ENV_SOURCE = "env:MINIMAX_API_KEY";
+export const MINIMAX_MCODE_SOURCE = "mcode:oauth";
 
 const LABEL = "MiniMax";
 const CONFIG_FILE_LIMIT_BYTES = 64 * 1024;
@@ -49,6 +52,12 @@ export type MiniMaxCredentialResolution =
       source: string;
       path?: string;
       baseUrl: string;
+      /**
+       * "oauth" marks a bearer token that belongs to a managed login rather
+       * than to an API secret key. A managed login answers the coding-plan
+       * endpoint; an API secret key answers the token-plan endpoint.
+       */
+      kind?: "api-key" | "oauth";
     }
   | {
       status: "missing" | "invalid" | "error";
@@ -83,6 +92,69 @@ export type NormalizedMiniMaxPayload = {
 export function minimaxConfigPath(): string {
   const configured = process.env.MMX_CONFIG_DIR?.trim();
   return join(configured || join(homedir(), ".mmx"), "config.json");
+}
+
+/**
+ * The MiniMax Code (mcode) OAuth store. A managed login keeps its bearer
+ * token there, and that login is what the coding lanes actually bill, so it
+ * is the account a quota reading should follow when the lane fleet runs on
+ * mcode.
+ *
+ * The store is read only when MINIMAX_MCODE_AUTH_FILE names it: a reading
+ * must follow a billing account on purpose, never by the accident of a
+ * directory that happens to exist on the host.
+ */
+export function minimaxMcodeAuthPath(): string | undefined {
+  const configured = process.env.MINIMAX_MCODE_AUTH_FILE?.trim();
+  return configured ? configured : undefined;
+}
+
+/**
+ * Read the managed-login bearer token out of the mcode OAuth store. The
+ * store keeps one record per login, each with its own access token and
+ * expiry, so the first live record wins.
+ */
+export function extractMiniMaxMcodeCredential(
+  value: unknown,
+  path: string,
+  now: number = Date.now(),
+): MiniMaxCredentialResolution {
+  const root = objectValue(value);
+  if (!root)
+    return {
+      status: "invalid",
+      source: MINIMAX_MCODE_SOURCE,
+      path,
+      error: "json_parse_error",
+    };
+  const records = objectValue(root.records);
+  let sawRecord = false;
+  if (records)
+    for (const record of Object.values(records)) {
+      const entry = objectValue(record);
+      if (!entry) continue;
+      sawRecord = true;
+      const expiresAtMs = numberValue(entry.expiresAtMs);
+      if (expiresAtMs !== undefined && expiresAtMs <= now) continue;
+      const token = usableLiteralSecret(entry.accessToken);
+      if (!token) continue;
+      return {
+        status: "available",
+        key: token,
+        source: MINIMAX_MCODE_SOURCE,
+        path,
+        baseUrl: configuredBaseUrl(),
+        kind: "oauth",
+      };
+    }
+  return sawRecord
+    ? {
+        status: "invalid",
+        source: MINIMAX_MCODE_SOURCE,
+        path,
+        error: "credential_missing",
+      }
+    : { status: "missing", source: MINIMAX_MCODE_SOURCE, path };
 }
 
 export function extractMiniMaxCredential(
@@ -136,6 +208,7 @@ export function extractMiniMaxCliCredentials(
       source: MINIMAX_CLI_SOURCE,
       path,
       baseUrl,
+      kind: "oauth",
     });
   }
   if (apiKey) {
@@ -220,6 +293,29 @@ export function resolveMiniMaxCredentials(): MiniMaxCredentialResolution[] {
     credentials.push(missingCliCredential(cliPath));
   }
 
+  const mcodePath = minimaxMcodeAuthPath();
+  if (mcodePath) {
+    const mcodeResult = readBoundedJsonFile(mcodePath);
+    if (mcodeResult.status === "success") {
+      credentials.push(
+        extractMiniMaxMcodeCredential(mcodeResult.value, mcodePath),
+      );
+    } else if (mcodeResult.status === "invalid") {
+      credentials.push({
+        status: mcodeResult.error === "json_parse_error" ? "invalid" : "error",
+        source: MINIMAX_MCODE_SOURCE,
+        path: mcodePath,
+        error: mcodeResult.error,
+      });
+    } else {
+      credentials.push({
+        status: "missing",
+        source: MINIMAX_MCODE_SOURCE,
+        path: mcodePath,
+      });
+    }
+  }
+
   return credentials;
 }
 
@@ -275,6 +371,7 @@ async function fetchQuotaWithDependencies(
         resolution.baseUrl,
         dependencies.fetch,
         dependencies.deadlineMs,
+        resolution.kind,
       );
       const normalized = normalizeMiniMaxPayload(payload, resolution.baseUrl);
       if (
@@ -629,9 +726,18 @@ async function requestMiniMax(
   baseUrl: string,
   fetchImplementation: typeof globalThis.fetch,
   deadlineMs: number,
+  kind?: "api-key" | "oauth",
 ): Promise<unknown> {
   const apiKey = key.startsWith("sk-api-");
-  const url = `${baseUrl}${apiKey ? MINIMAX_BALANCE_PATH : MINIMAX_QUOTA_PATH}`;
+  // A managed-login bearer token is answered by the coding-plan endpoint;
+  // an API secret key keeps answering the token-plan endpoint it always did.
+  const path =
+    kind === "oauth"
+      ? MINIMAX_CODING_PLAN_PATH
+      : apiKey
+        ? MINIMAX_BALANCE_PATH
+        : MINIMAX_QUOTA_PATH;
+  const url = `${baseUrl}${path}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), deadlineMs);
   let response: Response | undefined;
